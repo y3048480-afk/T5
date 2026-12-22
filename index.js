@@ -1,419 +1,601 @@
+
+require('dotenv').config();
 const {
-  Client, GatewayIntentBits, Partials, REST, Routes,
-  SlashCommandBuilder, PermissionFlagsBits, ChannelType,
-  EmbedBuilder, ActionRowBuilder, StringSelectMenuBuilder,
-  ButtonBuilder, ButtonStyle, PermissionsBitField
-} = require("discord.js");
-const fs = require("fs");
-const path = require("path");
+  Client,
+  GatewayIntentBits,
+  Partials,
+  REST,
+  Routes,
+  SlashCommandBuilder,
+  PermissionFlagsBits,
+  EmbedBuilder,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ChannelType,
+  MessageFlags
+} = require('discord.js');
+const { getGuildConfig, updateGuildConfig, loadConfig } = require('./utils/storage');
 
-const TOKEN = process.env.DISCORD_TOKEN;
-const CLIENT_ID = process.env.CLIENT_ID;
-const GUILD_ID = process.env.GUILD_ID || "";
-if (!TOKEN || !CLIENT_ID) throw new Error("Set DISCORD_TOKEN and CLIENT_ID in environment variables.");
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+    GatewayIntentBits.GuildMessageReactions
+  ],
+  partials: [Partials.Channel, Partials.Message, Partials.Reaction]
+});
 
-const DATA_DIR = path.join(__dirname, "data");
-const DATA_FILE = path.join(DATA_DIR, "config.json");
-if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+const activeTimers = new Map();
 
-const defaults = { guilds: {} };
-function loadData() {
-  try { return JSON.parse(fs.readFileSync(DATA_FILE, "utf8")); }
-  catch { return structuredClone(defaults); }
+function parseDurationToMs(input) {
+  const match = input.trim().toLowerCase().match(/^(\d+)\s*(s|m|h|d)$/);
+  if (!match) return null;
+  const value = Number(match[1]);
+  const unit = match[2];
+  const multipliers = {
+    s: 1000,
+    m: 60 * 1000,
+    h: 60 * 60 * 1000,
+    d: 24 * 60 * 60 * 1000
+  };
+  return value * multipliers[unit];
 }
-let db = loadData();
-function saveData() {
-  fs.writeFileSync(DATA_FILE, JSON.stringify(db, null, 2));
-}
-function guildData(guildId) {
-  if (!db.guilds[guildId]) {
-    db.guilds[guildId] = { lineChannels: {}, autoReacts: {}, ticketPanel: null, ticketOptions: {}, tickets: {} };
-    saveData();
+
+function pickRandomWinners(entries, count) {
+  const unique = [...new Set(entries)];
+  for (let i = unique.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [unique[i], unique[j]] = [unique[j], unique[i]];
   }
-  return db.guilds[guildId];
-}
-function isAdmin(interaction) {
-  return interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) ||
-         interaction.memberPermissions?.has(PermissionFlagsBits.Administrator);
-}
-function validUrl(value) {
-  if (!value) return null;
-  try { const u = new URL(value); return ["http:", "https:"].includes(u.protocol) ? value : null; }
-  catch { return null; }
-}
-function cleanName(value) {
-  return value.toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/-+/g, "-").slice(0, 90) || "ticket";
-}
-function adminOnly(interaction) {
-  if (!isAdmin(interaction)) {
-    interaction.reply({ content: "ليس لديك صلاحية إدارة إعدادات البوت.", ephemeral: true });
-    return false;
-  }
-  return true;
+  return unique.slice(0, Math.min(count, unique.length));
 }
 
 const commands = [
-  new SlashCommandBuilder().setName("line").setDescription("إعداد الخط التلقائي")
-    .addSubcommand(s => s.setName("add").setDescription("تفعيل الخط في روم")
-      .addChannelOption(o => o.setName("channel").setDescription("الروم").addChannelTypes(ChannelType.GuildText).setRequired(true))
-      .addStringOption(o => o.setName("image").setDescription("رابط صورة الخط").setRequired(true)))
-    .addSubcommand(s => s.setName("remove").setDescription("إيقاف الخط في روم")
-      .addChannelOption(o => o.setName("channel").setDescription("الروم").addChannelTypes(ChannelType.GuildText).setRequired(true)))
-    .addSubcommand(s => s.setName("list").setDescription("عرض رومات الخط"))
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+  // /line
+  new SlashCommandBuilder()
+    .setName('line')
+    .setDescription('إدارة نظام الخط التلقائي في الرومات')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+    .addSubcommand((sub) =>
+      sub
+        .setName('set')
+        .setDescription('تفعيل الخط في روم')
+        .addChannelOption((opt) =>
+          opt.setName('channel').setDescription('الروم المستهدف').addChannelTypes(ChannelType.GuildText).setRequired(true)
+        )
+        .addStringOption((opt) => opt.setName('image').setDescription('رابط صورة الخط (اختياري)').setRequired(false))
+        .addStringOption((opt) => opt.setName('text').setDescription('نص فاصل بديل (اختياري)').setRequired(false))
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('remove')
+        .setDescription('حذف إعداد الخط')
+        .addChannelOption((opt) =>
+          opt.setName('channel').setDescription('الروم المراد إزالته').addChannelTypes(ChannelType.GuildText).setRequired(true)
+        )
+    )
+    .addSubcommand((sub) => sub.setName('list').setDescription('عرض الرومات المفعّل فيها الخط')),
 
-  new SlashCommandBuilder().setName("autoreact").setDescription("إعداد التفاعل التلقائي")
-    .addSubcommand(s => s.setName("add").setDescription("إضافة تفاعل تلقائي")
-      .addChannelOption(o => o.setName("channel").setDescription("الروم").addChannelTypes(ChannelType.GuildText).setRequired(true))
-      .addStringOption(o => o.setName("emoji").setDescription("الإيموجي").setRequired(true)))
-    .addSubcommand(s => s.setName("remove").setDescription("حذف التفاعل التلقائي")
-      .addChannelOption(o => o.setName("channel").setDescription("الروم").addChannelTypes(ChannelType.GuildText).setRequired(true))
-      .addStringOption(o => o.setName("emoji").setDescription("الإيموجي المراد حذفه").setRequired(true)))
-    .addSubcommand(s => s.setName("list").setDescription("عرض إعدادات التفاعل"))
-    .addSubcommand(s => s.setName("toggle").setDescription("تشغيل أو إيقاف التفاعل"))
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+  // /autoreact
+  new SlashCommandBuilder()
+    .setName('autoreact')
+    .setDescription('إدارة نظام التفاعل التلقائي')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+    .addSubcommand((sub) =>
+      sub
+        .setName('add')
+        .setDescription('إضافة تفاعل تلقائي')
+        .addStringOption((opt) => opt.setName('trigger').setDescription('الكلمة أو العبارة المفتاحية').setRequired(true))
+        .addStringOption((opt) => opt.setName('emoji').setDescription('الإيموجي (Unicode أو <:name:id>)').setRequired(true))
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('remove')
+        .setDescription('حذف تفاعل')
+        .addStringOption((opt) => opt.setName('trigger').setDescription('الكلمة المراد حذف تفاعلها').setRequired(true))
+    )
+    .addSubcommand((sub) => sub.setName('list').setDescription('عرض التفاعلات'))
+    .addSubcommand((sub) =>
+      sub
+        .setName('toggle')
+        .setDescription('تشغيل أو إيقاف النظام')
+        .addBooleanOption((opt) => opt.setName('enabled').setDescription('true للتشغيل / false للإيقاف').setRequired(true))
+    ),
 
-  new SlashCommandBuilder().setName("clear").setDescription("حذف عدد من الرسائل")
-    .addIntegerOption(o => o.setName("amount").setDescription("عدد الرسائل من 1 إلى 100").setMinValue(1).setMaxValue(100).setRequired(true))
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
+  // /lock & /unlock
+  new SlashCommandBuilder()
+    .setName('lock')
+    .setDescription('قفل روم الحالي أو المحدد')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
+    .addChannelOption((opt) =>
+      opt.setName('channel').setDescription('الروم المراد قفله').addChannelTypes(ChannelType.GuildText).setRequired(false)
+    )
+    .addStringOption((opt) => opt.setName('reason').setDescription('سبب القفل').setRequired(false)),
 
-  new SlashCommandBuilder().setName("lock").setDescription("قفل روم ومنع الأعضاء من الكتابة")
-    .addChannelOption(o => o.setName("channel").setDescription("الروم (اتركه فارغاً للروم الحالي)").addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement))
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels),
+  new SlashCommandBuilder()
+    .setName('unlock')
+    .setDescription('فتح روم مقفل')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
+    .addChannelOption((opt) =>
+      opt.setName('channel').setDescription('الروم المراد فتحه').addChannelTypes(ChannelType.GuildText).setRequired(false)
+    ),
 
-  new SlashCommandBuilder().setName("unlock").setDescription("فتح روم والسماح للأعضاء بالكتابة")
-    .addChannelOption(o => o.setName("channel").setDescription("الروم (اتركه فارغاً للروم الحالي)").addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement))
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels),
+  // /ticket
+  new SlashCommandBuilder()
+    .setName('ticket')
+    .setDescription('إدارة نظام التذاكر')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+    .addSubcommand((sub) =>
+      sub
+        .setName('setup')
+        .setDescription('حفظ إعدادات التكت')
+        .addChannelOption((opt) =>
+          opt.setName('panel_channel').setDescription('روم إرسال لوحة التكت').addChannelTypes(ChannelType.GuildText).setRequired(true)
+        )
+        .addChannelOption((opt) =>
+          opt.setName('category').setDescription('كاتيجوري فتح التذاكر').addChannelTypes(ChannelType.GuildCategory).setRequired(true)
+        )
+        .addRoleOption((opt) => opt.setName('support_role').setDescription('رتبة الدعم الفني').setRequired(true))
+        .addChannelOption((opt) =>
+          opt.setName('log_channel').setDescription('روم سجل التذاكر').addChannelTypes(ChannelType.GuildText).setRequired(false)
+        )
+    ),
 
-  new SlashCommandBuilder().setName("ticket").setDescription("إدارة نظام التكت")
-    .addSubcommand(s => s.setName("panel").setDescription("إنشاء لوحة التكت")
-      .addChannelOption(o => o.setName("channel").setDescription("روم إرسال اللوحة").addChannelTypes(ChannelType.GuildText).setRequired(true))
-      .addStringOption(o => o.setName("title").setDescription("عنوان الإيمبد").setRequired(true))
-      .addStringOption(o => o.setName("description").setDescription("وصف الإيمبد").setRequired(true))
-      .addStringOption(o => o.setName("image").setDescription("رابط الصورة الرئيسية"))
-      .addStringOption(o => o.setName("thumbnail").setDescription("رابط الصورة المصغرة"))
-      .addStringOption(o => o.setName("color").setDescription("لون HEX مثل #5865F2")))
-    .addSubcommand(s => s.setName("edit-panel").setDescription("تعديل لوحة التكت الحالية")
-      .addStringOption(o => o.setName("title").setDescription("العنوان"))
-      .addStringOption(o => o.setName("description").setDescription("الوصف"))
-      .addStringOption(o => o.setName("image").setDescription("رابط الصورة الرئيسية"))
-      .addStringOption(o => o.setName("thumbnail").setDescription("رابط الصورة المصغرة"))
-      .addStringOption(o => o.setName("color").setDescription("لون HEX")))
-    .addSubcommand(s => s.setName("add-option").setDescription("إضافة نوع تكت للقائمة")
-      .addStringOption(o => o.setName("key").setDescription("معرّف إنجليزي قصير مثل support").setRequired(true))
-      .addStringOption(o => o.setName("label").setDescription("اسم الخيار").setRequired(true))
-      .addStringOption(o => o.setName("description").setDescription("وصف الخيار").setRequired(true))
-      .addStringOption(o => o.setName("emoji").setDescription("إيموجي الخيار"))
-      .addChannelOption(o => o.setName("category").setDescription("كاتيجوري التكت").addChannelTypes(ChannelType.GuildCategory).setRequired(true))
-      .addRoleOption(o => o.setName("support-role").setDescription("رتبة الدعم").setRequired(true)))
-    .addSubcommand(s => s.setName("edit-option").setDescription("تعديل نوع تكت")
-      .addStringOption(o => o.setName("key").setDescription("معرّف الخيار").setRequired(true))
-      .addStringOption(o => o.setName("label").setDescription("الاسم الجديد"))
-      .addStringOption(o => o.setName("description").setDescription("الوصف الجديد"))
-      .addStringOption(o => o.setName("emoji").setDescription("الإيموجي الجديد"))
-      .addChannelOption(o => o.setName("category").setDescription("الكاتيجوري الجديدة").addChannelTypes(ChannelType.GuildCategory))
-      .addRoleOption(o => o.setName("support-role").setDescription("رتبة الدعم الجديدة")))
-    .addSubcommand(s => s.setName("remove-option").setDescription("حذف نوع تكت")
-      .addStringOption(o => o.setName("key").setDescription("معرّف الخيار").setRequired(true)))
-    .addSubcommand(s => s.setName("list").setDescription("عرض أنواع التكت"))
-    .addSubcommand(s => s.setName("rename").setDescription("تغيير اسم التكت الحالي")
-      .addStringOption(o => o.setName("name").setDescription("الاسم الجديد").setRequired(true)))
-    .addSubcommand(s => s.setName("add-user").setDescription("إضافة عضو للتكت الحالي")
-      .addUserOption(o => o.setName("user").setDescription("العضو").setRequired(true)))
-    .addSubcommand(s => s.setName("remove-user").setDescription("إزالة عضو من التكت الحالي")
-      .addUserOption(o => o.setName("user").setDescription("العضو").setRequired(true)))
-    .addSubcommand(s => s.setName("close").setDescription("إغلاق التكت الحالي"))
-    .addSubcommand(s => s.setName("reopen").setDescription("إعادة فتح التكت الحالي"))
-];
+  // /giveaway
+  new SlashCommandBuilder()
+    .setName('giveaway')
+    .setDescription('إدارة الجيفاوي')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+    .addSubcommand((sub) =>
+      sub
+        .setName('start')
+        .setDescription('بدء جيفاوي جديدة')
+        .addStringOption((opt) => opt.setName('duration').setDescription('المدة مثل: 30m, 2h, 1d').setRequired(true))
+        .addIntegerOption((opt) => opt.setName('winners').setDescription('عدد الفائزين').setMinValue(1).setMaxValue(20).setRequired(true))
+        .addStringOption((opt) => opt.setName('prize').setDescription('الجائزة').setRequired(true))
+        .addChannelOption((opt) =>
+          opt.setName('channel').setDescription('روم الجيفاوي').addChannelTypes(ChannelType.GuildText).setRequired(false)
+        )
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('end')
+        .setDescription('إنهاء جيفاوي فوراً')
+        .addStringOption((opt) => opt.setName('message_id').setDescription('معرّف رسالة الجيفاوي').setRequired(true))
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('reroll')
+        .setDescription('إعادة سحب فائزين لجيفاوي منتهية')
+        .addStringOption((opt) => opt.setName('message_id').setDescription('معرّف رسالة الجيفاوي').setRequired(true))
+    )
+].map((cmd) => cmd.toJSON());
 
-const client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
-  partials: [Partials.Channel, Partials.Message]
-});
+async function finishGiveaway(guildId, messageId) {
+  if (activeTimers.has(messageId)) {
+    clearTimeout(activeTimers.get(messageId));
+    activeTimers.delete(messageId);
+  }
 
-async function registerCommands() {
-  const rest = new REST({ version: "10" }).setToken(TOKEN);
-  const body = commands.map(c => c.toJSON());
-  if (GUILD_ID) await rest.put(Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID), { body });
-  else await rest.put(Routes.applicationCommands(CLIENT_ID), { body });
-  console.log(`Registered ${body.length} slash commands.`);
-}
+  const guildCfg = getGuildConfig(guildId);
+  const gw = guildCfg.giveaways?.[messageId];
+  if (!gw || gw.ended) return;
 
-function buildPanelEmbed(panel) {
-  const e = new EmbedBuilder().setTitle(panel.title).setDescription(panel.description)
-    .setColor(panel.color || "#5865F2");
-  if (panel.image) e.setImage(panel.image);
-  if (panel.thumbnail) e.setThumbnail(panel.thumbnail);
-  return e;
-}
-function buildTicketMenu(gd) {
-  const options = Object.entries(gd.ticketOptions).slice(0, 25).map(([key, v]) => {
-    const item = { label: v.label.slice(0, 100), description: v.description.slice(0, 100), value: key };
-    if (v.emoji) item.emoji = v.emoji;
-    return item;
+  updateGuildConfig(guildId, (cfg) => {
+    if (cfg.giveaways[messageId]) cfg.giveaways[messageId].ended = true;
+    return cfg;
   });
-  if (!options.length) return null;
-  return new ActionRowBuilder().addComponents(
-    new StringSelectMenuBuilder().setCustomId("vm_ticket_select").setPlaceholder("اختر نوع التكت").addOptions(options)
-  );
-}
-function ticketButtons() {
-  return new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setCustomId("vm_ticket_close").setLabel("إغلاق التكت").setEmoji("🔒").setStyle(ButtonStyle.Danger)
-  );
-}
-function getTicketRecord(gd, channelId) { return gd.tickets[channelId]; }
 
-client.once("ready", () => console.log(`Logged in as ${client.user.tag}`));
+  try {
+    const guild = await client.guilds.fetch(guildId);
+    const channel = await guild.channels.fetch(gw.channelId);
+    const msg = await channel.messages.fetch(messageId);
 
-client.on("messageCreate", async message => {
-  if (!message.guild || message.author.bot) return;
-  const gd = guildData(message.guild.id);
-  const line = gd.lineChannels[message.channel.id];
-  if (line?.enabled && line.image) {
-    try { await message.channel.send({ files: [line.image] }); } catch (e) { console.error("Line send:", e.message); }
+    const winners = pickRandomWinners(gw.entries || [], gw.winnersCount || 1);
+    const winnersText = winners.length ? winners.map((id) => `<@${id}>`).join(', ') : 'لا يوجد مشاركون كافون';
+
+    const endedEmbed = EmbedBuilder.from(msg.embeds[0] || new EmbedBuilder())
+      .setColor(0x57f287)
+      .setFooter({ text: 'انتهت الجيفاوي' });
+
+    await msg.edit({ embeds: [endedEmbed], components: [] });
+    await channel.send(`🎉 انتهت جيفاوي **${gw.prize}**! الفائزون: ${winnersText}`);
+  } catch (err) {
+    console.error('Giveaway finish error:', err);
   }
-  const react = gd.autoReacts[message.channel.id];
-  if (react?.enabled && Array.isArray(react.emojis)) {
-    for (const emoji of react.emojis) {
-      try { await message.react(emoji); } catch (e) { console.error("React:", e.message); }
+}
+
+function scheduleGiveaways() {
+  const config = loadConfig();
+  for (const [guildId, guildCfg] of Object.entries(config.guilds || {})) {
+    for (const [messageId, gw] of Object.entries(guildCfg.giveaways || {})) {
+      if (gw.ended) continue;
+      const remaining = gw.endsAt - Date.now();
+      if (remaining <= 0) {
+        finishGiveaway(guildId, messageId);
+      } else {
+        const timer = setTimeout(() => finishGiveaway(guildId, messageId), remaining);
+        activeTimers.set(messageId, timer);
+      }
+    }
+  }
+}
+
+client.once('ready', async () => {
+  console.log(`Logged in as ${client.user.tag}`);
+
+  const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN);
+  await rest.put(Routes.applicationCommands(process.env.CLIENT_ID), { body: commands });
+  console.log('Slash commands registered.');
+
+  scheduleGiveaways();
+});
+
+client.on('messageCreate', async (message) => {
+  if (!message.guild || message.author.bot) return;
+
+  const guildCfg = getGuildConfig(message.guild.id);
+
+  // 1) Auto-Line
+  const lineCfg = guildCfg.lines?.[message.channel.id];
+  if (lineCfg) {
+    try {
+      if (lineCfg.imageUrl) {
+        await message.channel.send({ content: lineCfg.imageUrl });
+      } else {
+        await message.channel.send({ content: lineCfg.dividerText || '━━━━━━━━━━━━━━━━━━━━' });
+      }
+    } catch (err) {
+      console.error('Line send error:', err);
+    }
+  }
+
+  // 2) Auto-React
+  if (guildCfg.autoreact?.enabled) {
+    const contentLower = message.content.toLowerCase();
+    for (const rule of guildCfg.autoreact.rules || []) {
+      if (contentLower.includes(rule.trigger.toLowerCase())) {
+        try {
+          await message.react(rule.emoji);
+        } catch (err) {
+          console.error(`React failed for ${rule.emoji}:`, err.message);
+        }
+      }
     }
   }
 });
 
-client.on("interactionCreate", async interaction => {
-  try {
-    if (interaction.isChatInputCommand()) {
-      const gd = guildData(interaction.guildId);
-      const group = interaction.commandName;
-      const sub = interaction.options.getSubcommand(false);
+client.on('interactionCreate', async (interaction) => {
+  if (interaction.isButton()) {
+    const guildId = interaction.guildId;
+    if (!guildId) return;
 
-      if (group === "line") {
-        if (!adminOnly(interaction)) return;
-        if (sub === "add") {
-          const ch = interaction.options.getChannel("channel");
-          const image = validUrl(interaction.options.getString("image"));
-          if (!image) return interaction.reply({ content: "رابط الصورة غير صالح. استخدم رابط HTTP أو HTTPS.", ephemeral: true });
-          gd.lineChannels[ch.id] = { image, enabled: true }; saveData();
-          return interaction.reply({ content: `تم تفعيل الخط التلقائي في ${ch}.`, ephemeral: true });
-        }
-        if (sub === "remove") {
-          const ch = interaction.options.getChannel("channel");
-          delete gd.lineChannels[ch.id]; saveData();
-          return interaction.reply({ content: `تم حذف إعداد الخط من ${ch}.`, ephemeral: true });
-        }
-        const lines = Object.entries(gd.lineChannels);
-        return interaction.reply({ content: lines.length ? lines.map(([id, v]) => `<#${id}> — ${v.enabled ? "مفعّل" : "متوقف"}`).join("\n") : "لا توجد رومات مضافة للخط.", ephemeral: true });
+    // Ticket open
+    if (interaction.customId === 'ticket_open') {
+      const cfg = getGuildConfig(guildId);
+      if (!cfg.ticket?.categoryId) {
+        return interaction.reply({ content: 'نظام التذاكر غير مُعد بعد.', flags: MessageFlags.Ephemeral });
       }
 
-      if (group === "autoreact") {
-        if (!adminOnly(interaction)) return;
-        if (sub === "add") {
-          const ch = interaction.options.getChannel("channel");
-          const emoji = interaction.options.getString("emoji");
-          gd.autoReacts[ch.id] ||= { enabled: true, emojis: [] };
-          if (!gd.autoReacts[ch.id].emojis.includes(emoji)) gd.autoReacts[ch.id].emojis.push(emoji);
-          saveData();
-          return interaction.reply({ content: `تمت إضافة ${emoji} للتفاعل في ${ch}.`, ephemeral: true });
-        }
-        if (sub === "remove") {
-          const ch = interaction.options.getChannel("channel");
-          const emoji = interaction.options.getString("emoji");
-          if (gd.autoReacts[ch.id]) gd.autoReacts[ch.id].emojis = gd.autoReacts[ch.id].emojis.filter(x => x !== emoji);
-          saveData();
-          return interaction.reply({ content: `تم حذف التفاعل من ${ch}.`, ephemeral: true });
-        }
-        if (sub === "toggle") {
-          for (const item of Object.values(gd.autoReacts)) item.enabled = !item.enabled;
-          saveData();
-          return interaction.reply({ content: "تم تبديل حالة التفاعلات التلقائية في جميع الرومات.", ephemeral: true });
-        }
-        const entries = Object.entries(gd.autoReacts);
-        return interaction.reply({ content: entries.length ? entries.map(([id, v]) => `<#${id}> — ${v.enabled ? "مفعّل" : "متوقف"} — ${v.emojis.join(" ") || "بدون إيموجي"}`).join("\n") : "لا توجد تفاعلات مضافة.", ephemeral: true });
+      const existing = Object.entries(cfg.ticket.tickets || {}).find(([, t]) => t.ownerId === interaction.user.id);
+      if (existing) {
+        return interaction.reply({ content: `لديك تذكرة مفتوحة بالفعل: <#${existing[0]}>`, flags: MessageFlags.Ephemeral });
       }
 
-      if (group === "clear") {
-        if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageMessages)) {
-          return interaction.reply({ content: "تحتاج صلاحية Manage Messages لاستخدام هذا الأمر.", ephemeral: true });
-        }
-        const amount = interaction.options.getInteger("amount");
-        await interaction.deferReply({ ephemeral: true });
-        // Discord bulk delete only removes messages newer than 14 days.
-        const deleted = await interaction.channel.bulkDelete(amount, true);
-        return interaction.editReply(`تم حذف ${deleted.size} رسالة. ملاحظة: رسائل أقدم من 14 يوماً لا يمكن حذفها بهذا الأمر.`);
-      }
-
-      if (group === "lock" || group === "unlock") {
-        if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageChannels)) {
-          return interaction.reply({ content: "تحتاج صلاحية Manage Channels لاستخدام هذا الأمر.", ephemeral: true });
-        }
-        const channel = interaction.options.getChannel("channel") || interaction.channel;
-        if (![ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(channel.type)) {
-          return interaction.reply({ content: "هذا الأمر مخصص للرومات النصية فقط.", ephemeral: true });
-        }
-        if (group === "lock") {
-          await channel.permissionOverwrites.edit(interaction.guild.roles.everyone, { SendMessages: false });
-          return interaction.reply({ content: `تم قفل ${channel}.`, ephemeral: true });
-        }
-        await channel.permissionOverwrites.edit(interaction.guild.roles.everyone, { SendMessages: true });
-        return interaction.reply({ content: `تم فتح ${channel} والسماح للأعضاء بالكتابة.`, ephemeral: true });
-      }
-
-      if (group === "ticket") {
-        if (["panel", "edit-panel", "add-option", "edit-option", "remove-option", "list"].includes(sub) && !adminOnly(interaction)) return;
-        if (sub === "panel") {
-          const channel = interaction.options.getChannel("channel");
-          const panel = {
-            channelId: channel.id,
-            title: interaction.options.getString("title"),
-            description: interaction.options.getString("description"),
-            image: validUrl(interaction.options.getString("image")),
-            thumbnail: validUrl(interaction.options.getString("thumbnail")),
-            color: interaction.options.getString("color") || "#5865F2"
-          };
-          gd.ticketPanel = panel; saveData();
-          const menu = buildTicketMenu(gd);
-          if (!menu) return interaction.reply({ content: "تم حفظ إعدادات اللوحة، لكن أضف خيارات أولاً باستخدام `/ticket add-option` ثم أعد إنشاء اللوحة.", ephemeral: true });
-          const sent = await channel.send({ embeds: [buildPanelEmbed(panel)], components: [menu] });
-          gd.ticketPanel.messageId = sent.id; saveData();
-          return interaction.reply({ content: `تم إرسال لوحة التكت في ${channel}.`, ephemeral: true });
-        }
-        if (sub === "edit-panel") {
-          if (!gd.ticketPanel) return interaction.reply({ content: "لا توجد لوحة محفوظة. استخدم `/ticket panel` أولاً.", ephemeral: true });
-          const p = gd.ticketPanel;
-          const title = interaction.options.getString("title");
-          const description = interaction.options.getString("description");
-          const image = interaction.options.getString("image");
-          const thumbnail = interaction.options.getString("thumbnail");
-          const color = interaction.options.getString("color");
-          if (title) p.title = title;
-          if (description) p.description = description;
-          if (image !== null) p.image = validUrl(image);
-          if (thumbnail !== null) p.thumbnail = validUrl(thumbnail);
-          if (color) p.color = color;
-          saveData();
-          const channel = await interaction.guild.channels.fetch(p.channelId).catch(() => null);
-          if (!channel) return interaction.reply({ content: "تعذر العثور على روم اللوحة.", ephemeral: true });
-          const msg = await channel.messages.fetch(p.messageId).catch(() => null);
-          if (!msg) return interaction.reply({ content: "تعذر العثور على رسالة اللوحة. أعد إنشاءها باستخدام `/ticket panel`.", ephemeral: true });
-          await msg.edit({ embeds: [buildPanelEmbed(p)], components: [buildTicketMenu(gd)].filter(Boolean) });
-          return interaction.reply({ content: "تم تعديل لوحة التكت.", ephemeral: true });
-        }
-        if (sub === "add-option") {
-          const key = interaction.options.getString("key").toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 40);
-          if (!key) return interaction.reply({ content: "المعرّف غير صالح.", ephemeral: true });
-          if (Object.keys(gd.ticketOptions).length >= 25) return interaction.reply({ content: "الحد الأقصى 25 خياراً.", ephemeral: true });
-          gd.ticketOptions[key] = {
-            label: interaction.options.getString("label"),
-            description: interaction.options.getString("description"),
-            emoji: interaction.options.getString("emoji"),
-            categoryId: interaction.options.getChannel("category").id,
-            supportRoleId: interaction.options.getRole("support-role").id
-          };
-          saveData();
-          return interaction.reply({ content: `تمت إضافة خيار **${gd.ticketOptions[key].label}**. أعد نشر اللوحة بـ \`/ticket panel\` لتحديث القائمة.`, ephemeral: true });
-        }
-        if (sub === "edit-option") {
-          const key = interaction.options.getString("key");
-          const opt = gd.ticketOptions[key];
-          if (!opt) return interaction.reply({ content: "هذا الخيار غير موجود.", ephemeral: true });
-          for (const [field, option] of [["label","label"],["description","description"],["emoji","emoji"]]) {
-            const value = interaction.options.getString(option); if (value !== null) opt[field] = value;
-          }
-          const cat = interaction.options.getChannel("category");
-          const role = interaction.options.getRole("support-role");
-          if (cat) opt.categoryId = cat.id;
-          if (role) opt.supportRoleId = role.id;
-          saveData();
-          return interaction.reply({ content: "تم تعديل الخيار. أعد نشر اللوحة لتحديث القائمة.", ephemeral: true });
-        }
-        if (sub === "remove-option") {
-          const key = interaction.options.getString("key");
-          if (!gd.ticketOptions[key]) return interaction.reply({ content: "الخيار غير موجود.", ephemeral: true });
-          delete gd.ticketOptions[key]; saveData();
-          return interaction.reply({ content: "تم حذف الخيار. أعد نشر اللوحة لتحديث القائمة.", ephemeral: true });
-        }
-        if (sub === "list") {
-          const items = Object.entries(gd.ticketOptions);
-          return interaction.reply({ content: items.length ? items.map(([k,v]) => `\`${k}\` — **${v.label}** — <@&${v.supportRoleId}>`).join("\n") : "لا توجد أنواع تكت.", ephemeral: true });
-        }
-
-        const record = getTicketRecord(gd, interaction.channelId);
-        if (!record) return interaction.reply({ content: "هذا الأمر يعمل داخل روم تكت أنشأه البوت فقط.", ephemeral: true });
-        const channel = interaction.channel;
-        const isStaff = interaction.memberPermissions?.has(PermissionFlagsBits.ManageChannels) || isAdmin(interaction);
-        if (sub !== "close" && !isStaff) return interaction.reply({ content: "هذا الأمر مخصص لفريق الإدارة والدعم.", ephemeral: true });
-        if (sub === "rename") {
-          const name = cleanName(interaction.options.getString("name"));
-          await channel.setName(name);
-          return interaction.reply({ content: `تم تغيير اسم التكت إلى **${name}**.`, ephemeral: true });
-        }
-        if (sub === "add-user" || sub === "remove-user") {
-          const user = interaction.options.getUser("user");
-          if (sub === "add-user") await channel.permissionOverwrites.edit(user.id, { ViewChannel: true, SendMessages: true, ReadMessageHistory: true });
-          else await channel.permissionOverwrites.delete(user.id).catch(() => {});
-          return interaction.reply({ content: sub === "add-user" ? `تمت إضافة ${user}.` : `تمت إزالة ${user}.`, ephemeral: true });
-        }
-        if (sub === "close" || sub === "reopen") {
-          const closed = sub === "close";
-          await channel.permissionOverwrites.edit(record.ownerId, { ViewChannel: true, SendMessages: !closed, ReadMessageHistory: true });
-          record.closed = closed; saveData();
-          return interaction.reply({ content: closed ? "تم إغلاق التكت." : "تم إعادة فتح التكت.", ephemeral: true });
-        }
-      }
-    }
-
-    if (interaction.isStringSelectMenu() && interaction.customId === "vm_ticket_select") {
-      const gd = guildData(interaction.guildId);
-      const key = interaction.values[0];
-      const option = gd.ticketOptions[key];
-      if (!option) return interaction.reply({ content: "هذا الخيار لم يعد متاحاً.", ephemeral: true });
-      const existing = Object.entries(gd.tickets).find(([, t]) => t.ownerId === interaction.user.id && !t.closed);
-      if (existing) return interaction.reply({ content: `لديك تكت مفتوح بالفعل: <#${existing[0]}>`, ephemeral: true });
-      const category = await interaction.guild.channels.fetch(option.categoryId).catch(() => null);
-      if (!category || category.type !== ChannelType.GuildCategory) return interaction.reply({ content: "كاتيجوري هذا النوع غير موجودة.", ephemeral: true });
+      const ticketNum = (cfg.ticket.counter || 0) + 1;
       const channel = await interaction.guild.channels.create({
-        name: cleanName(`ticket-${interaction.user.username}`),
+        name: `ticket-${ticketNum}`,
         type: ChannelType.GuildText,
-        parent: category.id,
+        parent: cfg.ticket.categoryId,
         permissionOverwrites: [
-          { id: interaction.guild.roles.everyone.id, deny: [PermissionsBitField.Flags.ViewChannel] },
-          { id: interaction.user.id, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages, PermissionsBitField.Flags.ReadMessageHistory, PermissionsBitField.Flags.AttachFiles, PermissionsBitField.Flags.EmbedLinks] },
-          { id: option.supportRoleId, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages, PermissionsBitField.Flags.ReadMessageHistory] },
-          { id: client.user.id, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages, PermissionsBitField.Flags.ManageChannels, PermissionsBitField.Flags.ReadMessageHistory] }
+          { id: interaction.guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
+          {
+            id: interaction.user.id,
+            allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory]
+          },
+          ...(cfg.ticket.supportRoleId
+            ? [
+                {
+                  id: cfg.ticket.supportRoleId,
+                  allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory]
+                }
+              ]
+            : [])
         ]
       });
-      gd.tickets[channel.id] = { ownerId: interaction.user.id, optionKey: key, closed: false, createdAt: Date.now() };
-      saveData();
-      const embed = new EmbedBuilder().setColor("#5865F2").setTitle(`تكت ${option.label}`)
-        .setDescription(`مرحباً ${interaction.user}، تم فتح تكتك.\nيرجى شرح طلبك وانتظار فريق الدعم.\n\n**القسم:** ${option.label}`)
-        .addFields({ name: "صاحب التكت", value: `${interaction.user}`, inline: true })
-        .setTimestamp();
-      await channel.send({ content: `${interaction.user} <@&${option.supportRoleId}>`, embeds: [embed], components: [ticketButtons()] });
-      return interaction.reply({ content: `تم إنشاء تكتك: ${channel}`, ephemeral: true });
+
+      updateGuildConfig(guildId, (g) => {
+        g.ticket.counter = ticketNum;
+        g.ticket.tickets[channel.id] = { ownerId: interaction.user.id, createdAt: Date.now() };
+        return g;
+      });
+
+      const closeRow = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('ticket_close').setLabel('إغلاق التذكرة').setStyle(ButtonStyle.Danger)
+      );
+
+      await channel.send({
+        content: `مرحباً <@${interaction.user.id}> ${cfg.ticket.supportRoleId ? `<@&${cfg.ticket.supportRoleId}>` : ''}`,
+        embeds: [new EmbedBuilder().setTitle(`تذكرة #${ticketNum}`).setDescription('اشرح مشكلتك وسيتم الرد عليك قريباً.').setColor(0x5865f2)],
+        components: [closeRow]
+      });
+
+      return interaction.reply({ content: `تم فتح تذكرتك: ${channel}`, flags: MessageFlags.Ephemeral });
     }
 
-    if (interaction.isButton() && interaction.customId === "vm_ticket_close") {
-      const gd = guildData(interaction.guildId);
-      const record = gd.tickets[interaction.channelId];
-      if (!record) return interaction.reply({ content: "هذا ليس تكت مسجلاً.", ephemeral: true });
-      const staff = interaction.memberPermissions?.has(PermissionFlagsBits.ManageChannels);
-      if (interaction.user.id !== record.ownerId && !staff) return interaction.reply({ content: "فقط صاحب التكت أو الإدارة يمكنه إغلاقه.", ephemeral: true });
-      await interaction.channel.permissionOverwrites.edit(record.ownerId, { SendMessages: false, ViewChannel: true });
-      record.closed = true; saveData();
-      return interaction.reply({ content: "تم إغلاق التكت. يمكن للإدارة استخدام `/ticket reopen` لإعادة فتحه." });
+    // Ticket close
+    if (interaction.customId === 'ticket_close') {
+      const cfg = getGuildConfig(guildId);
+      const ticketData = cfg.ticket?.tickets?.[interaction.channel.id];
+
+      updateGuildConfig(guildId, (g) => {
+        delete g.ticket.tickets[interaction.channel.id];
+        return g;
+      });
+
+      if (cfg.ticket?.logChannelId) {
+        const logCh = await interaction.guild.channels.fetch(cfg.ticket.logChannelId).catch(() => null);
+        if (logCh) {
+          await logCh.send({
+            embeds: [
+              new EmbedBuilder()
+                .setTitle('إغلاق تذكرة')
+                .addFields(
+                  { name: 'الروم', value: interaction.channel.name, inline: true },
+                  { name: 'صاحب التذكرة', value: ticketData ? `<@${ticketData.ownerId}>` : 'غير معروف', inline: true },
+                  { name: 'أغلقها', value: `<@${interaction.user.id}>`, inline: true }
+                )
+                .setColor(0xed4245)
+            ]
+          });
+        }
+      }
+
+      await interaction.reply({ content: 'سيتم حذف التذكرة خلال 3 ثوانٍ...' });
+      setTimeout(() => interaction.channel.delete().catch(() => {}), 3000);
+      return;
     }
-  } catch (error) {
-    console.error(error);
-    const payload = { content: "حدث خطأ أثناء تنفيذ الأمر. تأكد من صلاحيات البوت وإعداداته.", ephemeral: true };
-    if (interaction.isRepliable()) {
-      if (interaction.replied || interaction.deferred) await interaction.followUp(payload).catch(() => {});
-      else await interaction.reply(payload).catch(() => {});
+
+    // Giveaway join
+    if (interaction.customId === 'giveaway_join') {
+      const cfg = getGuildConfig(guildId);
+      const gw = cfg.giveaways?.[interaction.message.id];
+      if (!gw || gw.ended) {
+        return interaction.reply({ content: 'هذه الجيفاوي انتهت.', flags: MessageFlags.Ephemeral });
+      }
+
+      const alreadyJoined = gw.entries.includes(interaction.user.id);
+      updateGuildConfig(guildId, (g) => {
+        const target = g.giveaways[interaction.message.id];
+        if (!target) return g;
+        if (alreadyJoined) {
+          target.entries = target.entries.filter((id) => id !== interaction.user.id);
+        } else {
+          target.entries.push(interaction.user.id);
+        }
+        return g;
+      });
+
+      return interaction.reply({
+        content: alreadyJoined ? 'تم إنسحابك من الجيفاوي.' : 'تم تسجيل دخولك في الجيفاوي! 🎉',
+        flags: MessageFlags.Ephemeral
+      });
+    }
+    return;
+  }
+
+  if (!interaction.isChatInputCommand() || !interaction.guild) return;
+
+  const guildId = interaction.guild.id;
+  const { commandName } = interaction;
+
+  // /line
+  if (commandName === 'line') {
+    const sub = interaction.options.getSubcommand();
+    if (sub === 'set') {
+      const channel = interaction.options.getChannel('channel', true);
+      const imageUrl = interaction.options.getString('image') || null;
+      const dividerText = interaction.options.getString('text') || '━━━━━━━━━━━━━━━━━━━━';
+
+      updateGuildConfig(guildId, (g) => {
+        g.lines[channel.id] = { imageUrl, dividerText };
+        return g;
+      });
+
+      return interaction.reply({ content: `تم تفعيل الخط في ${channel}.`, flags: MessageFlags.Ephemeral });
+    }
+
+    if (sub === 'remove') {
+      const channel = interaction.options.getChannel('channel', true);
+      updateGuildConfig(guildId, (g) => {
+        delete g.lines[channel.id];
+        return g;
+      });
+      return interaction.reply({ content: `تم حذف إعداد الخط من ${channel}.`, flags: MessageFlags.Ephemeral });
+    }
+
+    if (sub === 'list') {
+      const cfg = getGuildConfig(guildId);
+      const entries = Object.entries(cfg.lines || {});
+      if (!entries.length) {
+        return interaction.reply({ content: 'لا توجد رومات مفعّل فيها الخط حالياً.', flags: MessageFlags.Ephemeral });
+      }
+      const list = entries.map(([chId, val]) => `• <#${chId}> — ${val.imageUrl ? 'صورة' : 'نص فاصل'}`).join('\n');
+      return interaction.reply({
+        embeds: [new EmbedBuilder().setTitle('رومات الخط المفعّلة').setDescription(list).setColor(0x2b2d31)],
+        flags: MessageFlags.Ephemeral
+      });
+    }
+  }
+
+  // /autoreact
+  if (commandName === 'autoreact') {
+    const sub = interaction.options.getSubcommand();
+    if (sub === 'add') {
+      const trigger = interaction.options.getString('trigger', true).trim();
+      const emoji = interaction.options.getString('emoji', true).trim();
+
+      updateGuildConfig(guildId, (g) => {
+        g.autoreact.rules = g.autoreact.rules.filter((r) => r.trigger.toLowerCase() !== trigger.toLowerCase());
+        g.autoreact.rules.push({ id: Date.now().toString(), trigger, emoji });
+        return g;
+      });
+
+      return interaction.reply({ content: `تمت إضافة التفاعل: **${trigger}** → ${emoji}`, flags: MessageFlags.Ephemeral });
+    }
+
+    if (sub === 'remove') {
+      const trigger = interaction.options.getString('trigger', true).trim().toLowerCase();
+      updateGuildConfig(guildId, (g) => {
+        g.autoreact.rules = g.autoreact.rules.filter((r) => r.trigger.toLowerCase() !== trigger);
+        return g;
+      });
+      return interaction.reply({ content: `تم حذف التفاعل الخاص بـ **${trigger}**.`, flags: MessageFlags.Ephemeral });
+    }
+
+    if (sub === 'list') {
+      const cfg = getGuildConfig(guildId);
+      const rules = cfg.autoreact?.rules || [];
+      if (!rules.length) {
+        return interaction.reply({ content: 'لا توجد تفاعلات مسجلة.', flags: MessageFlags.Ephemeral });
+      }
+      const description = rules.map((r, i) => `${i + 1}. **${r.trigger}** → ${r.emoji}`).join('\n');
+      return interaction.reply({
+        embeds: [
+          new EmbedBuilder()
+            .setTitle(`التفاعلات التلقائية (${cfg.autoreact.enabled ? 'مفعّل' : 'متوقف'})`)
+            .setDescription(description)
+            .setColor(0x5865f2)
+        ],
+        flags: MessageFlags.Ephemeral
+      });
+    }
+
+    if (sub === 'toggle') {
+      const enabled = interaction.options.getBoolean('enabled', true);
+      updateGuildConfig(guildId, (g) => {
+        g.autoreact.enabled = enabled;
+        return g;
+      });
+      return interaction.reply({
+        content: enabled ? 'تم تشغيل نظام التفاعل التلقائي.' : 'تم إيقاف نظام التفاعل التلقائي.',
+        flags: MessageFlags.Ephemeral
+      });
+    }
+  }
+
+  // /lock & /unlock
+  if (commandName === 'lock' || commandName === 'unlock') {
+    const channel = interaction.options.getChannel('channel') || interaction.channel;
+    const reason = interaction.options.getString('reason') || 'إجراء إداري';
+    const isLock = commandName === 'lock';
+
+    await channel.permissionOverwrites.edit(interaction.guild.roles.everyone, {
+      SendMessages: isLock ? false : null
+    });
+
+    return interaction.reply({
+      content: isLock ? `🔒 تم قفل ${channel} — السبب: ${reason}` : `🔓 تم فتح ${channel}`
+    });
+  }
+
+  // /ticket setup
+  if (commandName === 'ticket') {
+    const panelChannel = interaction.options.getChannel('panel_channel', true);
+    const category = interaction.options.getChannel('category', true);
+    const supportRole = interaction.options.getRole('support_role', true);
+    const logChannel = interaction.options.getChannel('log_channel');
+
+    updateGuildConfig(guildId, (g) => {
+      g.ticket.categoryId = category.id;
+      g.ticket.supportRoleId = supportRole.id;
+      g.ticket.logChannelId = logChannel ? logChannel.id : null;
+      return g;
+    });
+
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId('ticket_open').setLabel('فتح تذكرة').setStyle(ButtonStyle.Primary)
+    );
+
+    await panelChannel.send({
+      embeds: [
+        new EmbedBuilder()
+          .setTitle('الدعم الفني')
+          .setDescription('اضغط على الزر بالأسفل لفتح تذكرة جديدة.')
+          .setColor(0x5865f2)
+      ],
+      components: [row]
+    });
+
+    return interaction.reply({ content: `تم حفظ إعدادات التكت وإرسال اللوحة في ${panelChannel}.`, flags: MessageFlags.Ephemeral });
+  }
+
+  // /giveaway
+  if (commandName === 'giveaway') {
+    const sub = interaction.options.getSubcommand();
+
+    if (sub === 'start') {
+      const durationStr = interaction.options.getString('duration', true);
+      const winnersCount = interaction.options.getInteger('winners', true);
+      const prize = interaction.options.getString('prize', true);
+      const channel = interaction.options.getChannel('channel') || interaction.channel;
+
+      const durationMs = parseDurationToMs(durationStr);
+      if (!durationMs) {
+        return interaction.reply({ content: 'صيغة المدة غير صحيحة. استخدم مثل: `30m`, `2h`, `1d`.', flags: MessageFlags.Ephemeral });
+      }
+
+      const endsAt = Date.now() + durationMs;
+      const embed = new EmbedBuilder()
+        .setTitle(`🎉 جيفاوي: ${prize}`)
+        .setDescription(`اضغط على الزر للمشاركة.\nينتهي: <t:${Math.floor(endsAt / 1000)}:R>\nعدد الفائزين: **${winnersCount}**`)
+        .setColor(0xfee75c);
+
+      const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('giveaway_join').setLabel('دخول الجيفاوي').setStyle(ButtonStyle.Success)
+      );
+
+      const msg = await channel.send({ embeds: [embed], components: [row] });
+
+      updateGuildConfig(guildId, (g) => {
+        g.giveaways[msg.id] = {
+          channelId: channel.id,
+          prize,
+          winnersCount,
+          endsAt,
+          hostId: interaction.user.id,
+          entries: [],
+          ended: false
+        };
+        return g;
+      });
+
+      const timer = setTimeout(() => finishGiveaway(guildId, msg.id), durationMs);
+      activeTimers.set(msg.id, timer);
+
+      return interaction.reply({ content: `تم إطلاق الجيفاوي في ${channel}.`, flags: MessageFlags.Ephemeral });
+    }
+
+    if (sub === 'end') {
+      const messageId = interaction.options.getString('message_id', true);
+      await finishGiveaway(guildId, messageId);
+      return interaction.reply({ content: 'تم إنهاء الجيفاوي.', flags: MessageFlags.Ephemeral });
+    }
+
+    if (sub === 'reroll') {
+      const messageId = interaction.options.getString('message_id', true);
+      const cfg = getGuildConfig(guildId);
+      const gw = cfg.giveaways?.[messageId];
+      if (!gw) {
+        return interaction.reply({ content: 'لم يتم العثور على هذه الجيفاوي.', flags: MessageFlags.Ephemeral });
+      }
+      const winners = pickRandomWinners(gw.entries || [], gw.winnersCount || 1);
+      const text = winners.length ? winners.map((id) => `<@${id}>`).join(', ') : 'لا يوجد مشاركون';
+      return interaction.reply({ content: `🔁 إعادة سحب الجيفاوي (**${gw.prize}**): ${text}` });
     }
   }
 });
 
-(async () => {
-  await registerCommands();
-  await client.login(TOKEN);
-})();
+client.login(process.env.DISCORD_TOKEN);
