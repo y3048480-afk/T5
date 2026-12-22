@@ -1,4 +1,3 @@
-
 require('dotenv').config();
 const {
   Client,
@@ -28,6 +27,27 @@ const client = new Client({
 });
 
 const activeTimers = new Map();
+
+// إعدادات لوحة التكت حسب الصورة والإيموجي المرسل
+const TICKET_BANNER_URL =
+  process.env.TICKET_BANNER_URL ||
+  'https://cdn.discordapp.com/attachments/1563453457367699487/1584910637451051068/559fb07ec6d74a7392f32711d99acf4a.png?ex=6b2bbe8e&is=6b2a6d0e&hm=dd69925e5c837717c9f6f9641e32bb00bb8b4737bd0c13e44f5258c2ec7e3888&';
+
+const TICKET_EMOJI = {
+  id: '1580940177273266256',
+  name: 'emoji_3'
+};
+
+function buildTicketPanelComponents() {
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('ticket_open')
+      .setLabel('كلمنا الحين')
+      .setEmoji(TICKET_EMOJI)
+      .setStyle(ButtonStyle.Secondary)
+  );
+  return [row];
+}
 
 function parseDurationToMs(input) {
   const match = input.trim().toLowerCase().match(/^(\d+)\s*(s|m|h|d)$/);
@@ -313,12 +333,22 @@ client.on('interactionCreate', async (interaction) => {
       });
 
       const closeRow = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId('ticket_close').setLabel('إغلاق التذكرة').setStyle(ButtonStyle.Danger)
+        new ButtonBuilder()
+          .setCustomId('ticket_close')
+          .setLabel('إغلاق التذكرة')
+          .setEmoji(TICKET_EMOJI)
+          .setStyle(ButtonStyle.Danger)
       );
 
       await channel.send({
         content: `مرحباً <@${interaction.user.id}> ${cfg.ticket.supportRoleId ? `<@&${cfg.ticket.supportRoleId}>` : ''}`,
-        embeds: [new EmbedBuilder().setTitle(`تذكرة #${ticketNum}`).setDescription('اشرح مشكلتك وسيتم الرد عليك قريباً.').setColor(0x5865f2)],
+        embeds: [
+          new EmbedBuilder()
+            .setTitle(`تذكرة #${ticketNum}`)
+            .setDescription('اشرح طلبك أو مشكلتك وسيتم الرد عليك قريباً.')
+            .setColor(0x111214)
+            .setImage(TICKET_BANNER_URL)
+        ],
         components: [closeRow]
       });
 
@@ -515,21 +545,15 @@ client.on('interactionCreate', async (interaction) => {
       return g;
     });
 
-    const row = new ActionRowBuilder().addComponents(
-      new ButtonBuilder().setCustomId('ticket_open').setLabel('فتح تذكرة').setStyle(ButtonStyle.Primary)
-    );
-
     await panelChannel.send({
-      embeds: [
-        new EmbedBuilder()
-          .setTitle('الدعم الفني')
-          .setDescription('اضغط على الزر بالأسفل لفتح تذكرة جديدة.')
-          .setColor(0x5865f2)
-      ],
-      components: [row]
+      content: TICKET_BANNER_URL,
+      components: buildTicketPanelComponents()
     });
 
-    return interaction.reply({ content: `تم حفظ إعدادات التكت وإرسال اللوحة في ${panelChannel}.`, flags: MessageFlags.Ephemeral });
+    return interaction.reply({
+      content: `تم حفظ إعدادات التكت وإرسال اللوحة بنفس الشكل في ${panelChannel}.`,
+      flags: MessageFlags.Ephemeral
+    });
   }
 
   // /giveaway
