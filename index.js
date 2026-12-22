@@ -12,13 +12,16 @@ const {
   ButtonBuilder,
   ButtonStyle,
   ChannelType,
-  MessageFlags
+  MessageFlags,
+  PresenceUpdateStatus
 } = require('discord.js');
 const { getGuildConfig, updateGuildConfig, loadConfig } = require('./utils/storage');
 
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMembers,
+    GatewayIntentBits.GuildPresences,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
     GatewayIntentBits.GuildMessageReactions
@@ -28,10 +31,13 @@ const client = new Client({
 
 const activeTimers = new Map();
 
-// إعدادات لوحة التكت حسب الصورة والإيموجي المرسل
+const RULES_CHANNEL_ID = '1571628878865367252';
+
 const TICKET_BANNER_URL =
   process.env.TICKET_BANNER_URL ||
-  'https://cdn.discordapp.com/attachments/1563453457367699487/1584912006979395744/Untitled53_20261222143403.png?ex=6b2bbfd4&is=6b2a6e54&hm=79e7d928dd15d3d8d658a1222890a5adbde8a0a41748f5aae3f5b1fd6ce0600c&8e&is=6b2a6d0e&hm=dd69925e5c837717c9f6f9641e32bb00bb8b4737bd0c13e44f5258c2ec7e3888&';
+  'https://cdn.discordapp.com/attachments/1563453457367699487/1584916292480008212/Untitled44_20261208175248-1.png?ex=6b2bc3d2&is=6b2a7252&hm=82c51dd2208e541ec6f33fd485b4e75cbe120908ad1b670b8a6c2fbebcc8b9fc&';
+
+const GIVEAWAY_BANNER_URL = process.env.GIVEAWAY_BANNER_URL || null;
 
 const TICKET_EMOJI = {
   id: '1580940177273266256',
@@ -71,6 +77,78 @@ function pickRandomWinners(entries, count) {
   }
   return unique.slice(0, Math.min(count, unique.length));
 }
+
+function parseHexColorStrict(input, fallback = 0xd97706) {
+  if (!input) return { ok: true, value: fallback };
+  const clean = input.replace('#', '').trim();
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) {
+    return { ok: false, value: fallback };
+  }
+  return { ok: true, value: parseInt(clean, 16) };
+}
+
+function isValidHttpUrl(input) {
+  if (!input) return true;
+  try {
+    const url = new URL(input.trim());
+    return url.protocol === 'https:' || url.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function buildGiveawayEmbed(gw, { ended = false, winners = [] } = {}) {
+  const entriesCount = (gw.entries || []).length;
+  const endsUnix = Math.floor(gw.endsAt / 1000);
+
+  const embed = new EmbedBuilder()
+    .setColor(ended ? 0x22c55e : 0xf59e0b)
+    .setAuthor({ name: ended ? 'GIVEAWAY ENDED • انتهت الجيفاوي' : 'GIVEAWAY • جيفاوي جديدة' })
+    .setTitle(`🎁 ${gw.prize}`)
+    .setDescription(
+      ended
+        ? `تم إغلاق السحب بنجاح.\n**الفائزون:** ${
+            winners.length ? winners.map((id) => `<@${id}>`).join(' • ') : 'لا يوجد مشاركون كافون'
+          }`
+        : `اضغط على زر **دخول السحب** للمشاركة الفورية، ويمكنك الضغط مرة أخرى للانسحاب.\n\n⏳ **ينتهي:** <t:${endsUnix}:R> (<t:${endsUnix}:f>)`
+    )
+    .addFields(
+      { name: '🏆 الفائزون', value: `\`${gw.winnersCount}\``, inline: true },
+      { name: '👥 المشاركون', value: `\`${entriesCount}\``, inline: true },
+      { name: '👑 المضيف', value: `<@${gw.hostId}>`, inline: true }
+    )
+    .setTimestamp(ended ? new Date() : new Date(gw.endsAt))
+    .setFooter({
+      text: ended ? `معرّف السحب: ${gw.messageId || '—'}` : 'ينتهي في'
+    });
+
+  if (GIVEAWAY_BANNER_URL) {
+    embed.setImage(GIVEAWAY_BANNER_URL);
+  }
+
+  return embed;
+}
+
+function buildGiveawayComponents(disabled = false) {
+  return [
+    new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId('giveaway_join')
+        .setLabel('دخول السحب')
+        .setEmoji('🎉')
+        .setStyle(ButtonStyle.Success)
+        .setDisabled(disabled),
+      new ButtonBuilder()
+        .setCustomId('giveaway_participants')
+        .setLabel('المشاركون')
+        .setEmoji('👥')
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(disabled)
+    )
+  ];
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const commands = [
   // /line
@@ -142,6 +220,60 @@ const commands = [
       opt.setName('channel').setDescription('الروم المراد فتحه').addChannelTypes(ChannelType.GuildText).setRequired(false)
     ),
 
+  // /clear
+  new SlashCommandBuilder()
+    .setName('clear')
+    .setDescription('حذف عدد من الرسائل في الروم')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages)
+    .addIntegerOption((opt) =>
+      opt.setName('amount').setDescription('عدد الرسائل (1 - 100)').setMinValue(1).setMaxValue(100).setRequired(true)
+    ),
+
+  // /embed
+  new SlashCommandBuilder()
+    .setName('embed')
+    .setDescription('إرسال رسالة Embed مخصصة')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages)
+    .addStringOption((opt) => opt.setName('title').setDescription('عنوان الإيمبد').setRequired(true))
+    .addStringOption((opt) => opt.setName('description').setDescription('وصف الإيمبد').setRequired(true))
+    .addChannelOption((opt) =>
+      opt.setName('channel').setDescription('الروم المستهدف').addChannelTypes(ChannelType.GuildText).setRequired(false)
+    )
+    .addStringOption((opt) => opt.setName('color').setDescription('لون Hex مثل: #d97706 أو d97706').setRequired(false))
+    .addStringOption((opt) => opt.setName('image').setDescription('رابط صورة (اختياري)').setRequired(false))
+    .addStringOption((opt) => opt.setName('footer').setDescription('نص سفلي (اختياري)').setRequired(false)),
+
+  // /broadcast
+  new SlashCommandBuilder()
+    .setName('broadcast')
+    .setDescription('إرسال برودكاست بالخاص للأعضاء')
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .addStringOption((opt) =>
+      opt
+        .setName('target')
+        .setDescription('الفئة المستهدفة')
+        .setRequired(true)
+        .addChoices(
+          { name: 'الأونلاين فقط', value: 'online' },
+          { name: 'جميع أعضاء السيرفر', value: 'all' }
+        )
+    )
+    .addStringOption((opt) => opt.setName('message').setDescription('نص الرسالة').setRequired(true)),
+
+  // /welcome
+  new SlashCommandBuilder()
+    .setName('welcome')
+    .setDescription('إعدادات رسالة الترحيب')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+    .addSubcommand((sub) =>
+      sub
+        .setName('set')
+        .setDescription('تحديد روم الترحيب')
+        .addChannelOption((opt) =>
+          opt.setName('channel').setDescription('روم الترحيب').addChannelTypes(ChannelType.GuildText).setRequired(true)
+        )
+    ),
+
   // /ticket
   new SlashCommandBuilder()
     .setName('ticket')
@@ -203,8 +335,13 @@ async function finishGiveaway(guildId, messageId) {
   const gw = guildCfg.giveaways?.[messageId];
   if (!gw || gw.ended) return;
 
+  const winners = pickRandomWinners(gw.entries || [], gw.winnersCount || 1);
+
   updateGuildConfig(guildId, (cfg) => {
-    if (cfg.giveaways[messageId]) cfg.giveaways[messageId].ended = true;
+    if (cfg.giveaways[messageId]) {
+      cfg.giveaways[messageId].ended = true;
+      cfg.giveaways[messageId].winners = winners;
+    }
     return cfg;
   });
 
@@ -213,15 +350,18 @@ async function finishGiveaway(guildId, messageId) {
     const channel = await guild.channels.fetch(gw.channelId);
     const msg = await channel.messages.fetch(messageId);
 
-    const winners = pickRandomWinners(gw.entries || [], gw.winnersCount || 1);
+    const endedEmbed = buildGiveawayEmbed({ ...gw, messageId }, { ended: true, winners });
+    await msg.edit({ embeds: [endedEmbed], components: buildGiveawayComponents(true) });
+
     const winnersText = winners.length ? winners.map((id) => `<@${id}>`).join(', ') : 'لا يوجد مشاركون كافون';
-
-    const endedEmbed = EmbedBuilder.from(msg.embeds[0] || new EmbedBuilder())
-      .setColor(0x57f287)
-      .setFooter({ text: 'انتهت الجيفاوي' });
-
-    await msg.edit({ embeds: [endedEmbed], components: [] });
-    await channel.send(`🎉 انتهت جيفاوي **${gw.prize}**! الفائزون: ${winnersText}`);
+    await channel.send({
+      embeds: [
+        new EmbedBuilder()
+          .setColor(0x22c55e)
+          .setTitle('🎊 مبروك للفائزين!')
+          .setDescription(`**الجائزة:** ${gw.prize}\n**الفائزون:** ${winnersText}`)
+      ]
+    });
   } catch (err) {
     console.error('Giveaway finish error:', err);
   }
@@ -251,6 +391,24 @@ client.once('ready', async () => {
   console.log('Slash commands registered.');
 
   scheduleGiveaways();
+});
+
+client.on('guildMemberAdd', async (member) => {
+  const guildCfg = getGuildConfig(member.guild.id);
+  const welcomeChannelId = guildCfg.welcome?.channelId;
+  if (!welcomeChannelId) return;
+
+  const channel = await member.guild.channels.fetch(welcomeChannelId).catch(() => null);
+  if (!channel) return;
+
+  const memberCount = member.guild.memberCount;
+  const welcomeMessage = [
+    `نورت السيرفر يا <@${member.id}>`,
+    `انت العضو رقم : **${memberCount}**`,
+    `لا تنسي قرائة القوانين من هون <#${RULES_CHANNEL_ID}>`
+  ].join('\n');
+
+  await channel.send({ content: welcomeMessage }).catch(() => {});
 });
 
 client.on('messageCreate', async (message) => {
@@ -344,15 +502,16 @@ client.on('interactionCreate', async (interaction) => {
         content: `مرحباً <@${interaction.user.id}> ${cfg.ticket.supportRoleId ? `<@&${cfg.ticket.supportRoleId}>` : ''}`,
         embeds: [
           new EmbedBuilder()
-            .setTitle(`تذكرة #${ticketNum}`)
-            .setDescription('اشرح طلبك أو مشكلتك وسيتم الرد عليك قريباً.')
-            .setColor(0x111214)
+            .setTitle(`تذكرة #${ticketNum} 🎫`)
+            .setDescription(`مرحباً <@${interaction.user.id}>، من فضلك اكتب منتجك و انتظر البائع.`)
+            .setColor(0xd97706)
             .setImage(TICKET_BANNER_URL)
+            .setFooter({ text: 'سيتم الرد عليك في أقرب وقت ممكن.' })
         ],
         components: [closeRow]
       });
 
-      return interaction.reply({ content: `تم فتح تذكرتك: ${channel}`, flags: MessageFlags.Ephemeral });
+      return interaction.reply({ content: `تم فتح تذكرتك بنجاح: ${channel}`, flags: MessageFlags.Ephemeral });
     }
 
     // Ticket close
@@ -396,10 +555,11 @@ client.on('interactionCreate', async (interaction) => {
         return interaction.reply({ content: 'هذه الجيفاوي انتهت.', flags: MessageFlags.Ephemeral });
       }
 
-      const alreadyJoined = gw.entries.includes(interaction.user.id);
-      updateGuildConfig(guildId, (g) => {
+      const alreadyJoined = (gw.entries || []).includes(interaction.user.id);
+      const updated = updateGuildConfig(guildId, (g) => {
         const target = g.giveaways[interaction.message.id];
         if (!target) return g;
+        target.entries = target.entries || [];
         if (alreadyJoined) {
           target.entries = target.entries.filter((id) => id !== interaction.user.id);
         } else {
@@ -408,8 +568,39 @@ client.on('interactionCreate', async (interaction) => {
         return g;
       });
 
+      const nextGw = updated.giveaways[interaction.message.id];
+      await interaction.message
+        .edit({
+          embeds: [buildGiveawayEmbed({ ...nextGw, messageId: interaction.message.id })],
+          components: buildGiveawayComponents(false)
+        })
+        .catch(() => {});
+
       return interaction.reply({
-        content: alreadyJoined ? 'تم إنسحابك من الجيفاوي.' : 'تم تسجيل دخولك في الجيفاوي! 🎉',
+        content: alreadyJoined ? 'تم انسحابك من الجيفاوي.' : 'تم تسجيل دخولك في الجيفاوي بنجاح! 🎉',
+        flags: MessageFlags.Ephemeral
+      });
+    }
+
+    // Giveaway participants preview
+    if (interaction.customId === 'giveaway_participants') {
+      const cfg = getGuildConfig(guildId);
+      const gw = cfg.giveaways?.[interaction.message.id];
+      if (!gw) {
+        return interaction.reply({ content: 'بيانات الجيفاوي غير متاحة.', flags: MessageFlags.Ephemeral });
+      }
+      const uniqueEntries = [...new Set(gw.entries || [])];
+      const preview = uniqueEntries.length
+        ? uniqueEntries.slice(0, 25).map((id) => `• <@${id}>`).join('\n')
+        : 'لا يوجد مشاركون حتى الآن.';
+
+      return interaction.reply({
+        embeds: [
+          new EmbedBuilder()
+            .setColor(0xf59e0b)
+            .setTitle(`قائمة المشاركين (${uniqueEntries.length})`)
+            .setDescription(preview)
+        ],
         flags: MessageFlags.Ephemeral
       });
     }
@@ -531,6 +722,107 @@ client.on('interactionCreate', async (interaction) => {
     });
   }
 
+  // /clear
+  if (commandName === 'clear') {
+    const amount = interaction.options.getInteger('amount', true);
+    const deleted = await interaction.channel.bulkDelete(amount, true);
+    return interaction.reply({
+      content: `تم حذف **${deleted.size}** رسالة.`,
+      flags: MessageFlags.Ephemeral
+    });
+  }
+
+  // /embed
+  if (commandName === 'embed') {
+    const title = interaction.options.getString('title', true);
+    const description = interaction.options.getString('description', true);
+    const channel = interaction.options.getChannel('channel') || interaction.channel;
+    const rawColor = interaction.options.getString('color');
+    const image = interaction.options.getString('image')?.trim() || null;
+    const footer = interaction.options.getString('footer') || null;
+
+    const parsedColor = parseHexColorStrict(rawColor);
+    if (!parsedColor.ok) {
+      return interaction.reply({
+        content: 'صيغة لون الـ Hex غير صحيحة. اكتبها مثل `#d97706` أو `d97706`.',
+        flags: MessageFlags.Ephemeral
+      });
+    }
+
+    if (!isValidHttpUrl(image)) {
+      return interaction.reply({
+        content: 'رابط الصورة لازم يبدأ بـ `https://` أو `http://`.',
+        flags: MessageFlags.Ephemeral
+      });
+    }
+
+    const embed = new EmbedBuilder()
+      .setTitle(title)
+      .setDescription(description)
+      .setColor(parsedColor.value);
+
+    if (image) embed.setImage(image);
+    if (footer) embed.setFooter({ text: footer });
+
+    try {
+      await channel.send({ embeds: [embed] });
+      return interaction.reply({
+        content: `تم إرسال الإيمبد في ${channel}.`,
+        flags: MessageFlags.Ephemeral
+      });
+    } catch {
+      return interaction.reply({
+        content: 'تعذر إرسال الإيمبد؛ تأكد من صلاحيات البوت في الروم أو صحة رابط الصورة.',
+        flags: MessageFlags.Ephemeral
+      });
+    }
+  }
+
+  // /broadcast
+  if (commandName === 'broadcast') {
+    const target = interaction.options.getString('target', true);
+    const text = interaction.options.getString('message', true);
+
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const members = await interaction.guild.members.fetch();
+
+    const filtered = members.filter((m) => {
+      if (m.user.bot) return false;
+      if (target === 'online') {
+        const status = m.presence?.status;
+        return status && status !== PresenceUpdateStatus.Offline;
+      }
+      return true;
+    });
+
+    let sent = 0;
+    let failed = 0;
+
+    for (const member of filtered.values()) {
+      try {
+        await member.send(text);
+        sent++;
+      } catch {
+        failed++;
+      }
+      await sleep(350);
+    }
+
+    return interaction.editReply({
+      content: `اكتمل البرودكاست (${target === 'online' ? 'أونلاين فقط' : 'الجميع'}): تم الإرسال لـ **${sent}** وفشل لـ **${failed}**.`
+    });
+  }
+
+  // /welcome
+  if (commandName === 'welcome') {
+    const channel = interaction.options.getChannel('channel', true);
+    updateGuildConfig(guildId, (g) => {
+      g.welcome = { channelId: channel.id };
+      return g;
+    });
+    return interaction.reply({ content: `تم تحديد روم الترحيب: ${channel}.`, flags: MessageFlags.Ephemeral });
+  }
+
   // /ticket setup
   if (commandName === 'ticket') {
     const panelChannel = interaction.options.getChannel('panel_channel', true);
@@ -545,13 +837,20 @@ client.on('interactionCreate', async (interaction) => {
       return g;
     });
 
+    const panelEmbed = new EmbedBuilder()
+      .setTitle('للشراء فك تذكرة من الضغط علي كلمنا الان')
+      .setDescription('يرجى الضغط على الزر بالأسفل لفتح تذكرة مباشرة مع البائع.')
+      .setColor(0xd97706)
+      .setImage(TICKET_BANNER_URL)
+      .setFooter({ text: 'نظام التذاكر المباشر للطلبات والاستفسارات' });
+
     await panelChannel.send({
-      content: TICKET_BANNER_URL,
+      embeds: [panelEmbed],
       components: buildTicketPanelComponents()
     });
 
     return interaction.reply({
-      content: `تم حفظ إعدادات التكت وإرسال اللوحة بنفس الشكل في ${panelChannel}.`,
+      content: `تم حفظ إعدادات التكت وإرسال لوحة الشراء بنجاح في ${panelChannel}.`,
       flags: MessageFlags.Ephemeral
     });
   }
@@ -568,31 +867,30 @@ client.on('interactionCreate', async (interaction) => {
 
       const durationMs = parseDurationToMs(durationStr);
       if (!durationMs) {
-        return interaction.reply({ content: 'صيغة المدة غير صحيحة. استخدم مثل: `30m`, `2h`, `1d`.', flags: MessageFlags.Ephemeral });
+        return interaction.reply({
+          content: 'صيغة المدة غير صحيحة. استخدم مثل: `30m`, `2h`, `1d`.',
+          flags: MessageFlags.Ephemeral
+        });
       }
 
       const endsAt = Date.now() + durationMs;
-      const embed = new EmbedBuilder()
-        .setTitle(`🎉 جيفاوي: ${prize}`)
-        .setDescription(`اضغط على الزر للمشاركة.\nينتهي: <t:${Math.floor(endsAt / 1000)}:R>\nعدد الفائزين: **${winnersCount}**`)
-        .setColor(0xfee75c);
+      const gwData = {
+        channelId: channel.id,
+        prize,
+        winnersCount,
+        endsAt,
+        hostId: interaction.user.id,
+        entries: [],
+        ended: false
+      };
 
-      const row = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId('giveaway_join').setLabel('دخول الجيفاوي').setStyle(ButtonStyle.Success)
-      );
-
-      const msg = await channel.send({ embeds: [embed], components: [row] });
+      const msg = await channel.send({
+        embeds: [buildGiveawayEmbed(gwData)],
+        components: buildGiveawayComponents(false)
+      });
 
       updateGuildConfig(guildId, (g) => {
-        g.giveaways[msg.id] = {
-          channelId: channel.id,
-          prize,
-          winnersCount,
-          endsAt,
-          hostId: interaction.user.id,
-          entries: [],
-          ended: false
-        };
+        g.giveaways[msg.id] = { ...gwData, messageId: msg.id };
         return g;
       });
 
@@ -616,8 +914,16 @@ client.on('interactionCreate', async (interaction) => {
         return interaction.reply({ content: 'لم يتم العثور على هذه الجيفاوي.', flags: MessageFlags.Ephemeral });
       }
       const winners = pickRandomWinners(gw.entries || [], gw.winnersCount || 1);
-      const text = winners.length ? winners.map((id) => `<@${id}>`).join(', ') : 'لا يوجد مشاركون';
-      return interaction.reply({ content: `🔁 إعادة سحب الجيفاوي (**${gw.prize}**): ${text}` });
+      const text = winners.length ? winners.map((id) => `<@${id}>`).join(' • ') : 'لا يوجد مشاركون';
+
+      return interaction.reply({
+        embeds: [
+          new EmbedBuilder()
+            .setColor(0x3b82f6)
+            .setTitle('🔁 إعادة سحب الجيفاوي')
+            .setDescription(`**الجائزة:** ${gw.prize}\n**الفائزون الجدد:** ${text}`)
+        ]
+      });
     }
   }
 });
