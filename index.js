@@ -31,7 +31,7 @@ const activeTimers = new Map();
 // إعدادات لوحة التكت حسب الصورة والإيموجي المرسل
 const TICKET_BANNER_URL =
   process.env.TICKET_BANNER_URL ||
-  'https://cdn.discordapp.com/attachments/1563453457367699487/1584910637451051068/559fb07ec6d74a7392f32711d99acf4a.png?ex=6b2bbe8e&is=6b2a6d0e&hm=dd69925e5c837717c9f6f9641e32bb00bb8b4737bd0c13e44f5258c2ec7e3888&';
+  'https://cdn.discordapp.com/attachments/1563453457367699487/1584912006979395744/Untitled53_20261222143403.png?ex=6b2bbfd4&is=6b2a6e54&hm=79e7d928dd15d3d8d658a1222890a5adbde8a0a41748f5aae3f5b1fd6ce0600c&8e&is=6b2a6d0e&hm=dd69925e5c837717c9f6f9641e32bb00bb8b4737bd0c13e44f5258c2ec7e3888&';
 
 const TICKET_EMOJI = {
   id: '1580940177273266256',
