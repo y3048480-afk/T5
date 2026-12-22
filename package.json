@@ -1,0 +1,12 @@
+{
+  "name": "vespera-manager",
+  "version": "1.0.0",
+  "description": "Discord server manager bot with tickets, auto line and auto reactions",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.19.3"
+  }
+}
