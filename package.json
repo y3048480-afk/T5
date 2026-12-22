@@ -1,12 +1,13 @@
 {
-  "name": "vespera-manager",
+  "name": "discord-multipurpose-bot",
   "version": "1.0.0",
-  "description": "Discord server manager bot with tickets, auto line and auto reactions",
+  "description": "Discord.js v14 bot with auto-line, autoreact, tickets, lock/unlock, and giveaways",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
   },
   "dependencies": {
-    "discord.js": "^14.19.3"
+    "discord.js": "^14.16.3",
+    "dotenv": "^16.4.5"
   }
 }
